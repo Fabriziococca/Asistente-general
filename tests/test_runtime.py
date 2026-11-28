@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 import json
 from http.server import ThreadingHTTPServer
 from threading import Thread
@@ -11,13 +12,17 @@ from urllib.request import urlopen, Request
 
 import discord
 
-from main import Bot, supervise
+from main import Bot, quota_retry_delay, supervise
 from runtime_health import HealthState, health_handler
 from test_tickets import Connection, pool_for
 from test_tickets import fixture
 
 
 class HealthTests(unittest.TestCase):
+    def test_quota_retries_within_one_minute_of_the_new_utc_month(self):
+        self.assertEqual(quota_retry_delay(datetime(2026, 11, 30, 23, 50, tzinfo=timezone.utc)), 660)
+        self.assertEqual(quota_retry_delay(datetime(2026, 11, 29, 23, 50, tzinfo=timezone.utc)), 3600)
+
     def test_readiness_reflects_components_and_stale_loop(self):
         state=HealthState()
         self.assertFalse(state.snapshot()['ready'])
@@ -57,11 +62,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         cog._recover_messages = AsyncMock(return_value=False)
         cog._recover_deliveries = AsyncMock(return_value=False)
         cog.inbox.next_retry_time = AsyncMock(return_value=None)
-        for minute in range(0, 61, 5):
+        cog.cleanup_tickets = AsyncMock()
+        for minute in range(0, 121, 5):
             with patch('cogs.tickets.time.time', return_value=10000 + minute*60):
                 await cog._run_recovery()
-        self.assertEqual(cog.inbox.next_retry_time.await_count, 2)
-        self.assertEqual(cog._recover_deliveries.await_count, 2)
+        self.assertEqual(cog.inbox.next_retry_time.await_count, 3)
+        self.assertEqual(cog._recover_deliveries.await_count, 3)
+        self.assertEqual(cog.cleanup_tickets.await_count, 2)
 
     async def test_pending_work_is_retried_before_idle_sweep(self):
         cog, _, _ = fixture()
@@ -93,6 +100,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with patch('main.time', NS(monotonic=lambda: now[0])), patch('main.asyncio.sleep', new=advance):
             await Bot._monitor_health(client)
         self.assertEqual(conn.fetchval.await_count, 2)
+        self.assertTrue(health.snapshot()['database'])
+
+    async def test_health_leaves_a_healthy_database_idle(self):
+        pool = MagicMock()
+        health = HealthState()
+        health.update(database=True)
+        client = NS(pool=pool, health=health, is_ready=lambda: True,
+                    is_closed=MagicMock(side_effect=[False, False, True]))
+        with patch('main.asyncio.sleep', new=AsyncMock()):
+            await Bot._monitor_health(client)
+        pool.acquire.assert_not_called()
         self.assertTrue(health.snapshot()['database'])
 
     async def test_transient_failure_creates_fresh_client_and_closes_previous(self):

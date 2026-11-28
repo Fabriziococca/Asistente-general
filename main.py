@@ -1,6 +1,8 @@
 import asyncio
 import contextlib
+from datetime import datetime, timedelta, timezone
 import logging
+import math
 import os
 import time
 
@@ -95,11 +97,11 @@ class Bot(commands.Bot):
                 await asyncio.sleep(30)
 
     async def _monitor_health(self):
-        checked = 0
+        checked = float('-inf')
         while not self.is_closed():
             self.health.update(discord=self.is_ready())
-            database_check_interval = 3600 if self.health.snapshot()['database'] else 10
-            if self.pool is not None and time.monotonic()-checked >= database_check_interval:
+            # Los barridos de tickets y las consultas reales actualizan la salud en operación normal.
+            if self.pool is not None and not self.health.snapshot()['database'] and time.monotonic()-checked >= 10:
                 try:
                     async with self.pool.acquire(timeout=10) as conn:
                         await conn.fetchval('SELECT 1', timeout=5)
@@ -138,6 +140,12 @@ class Bot(commands.Bot):
         self.health.update(database=False)
 
 
+def quota_retry_delay(now):
+    next_month = (now.replace(day=28) + timedelta(days=4)).replace(
+        day=1, hour=0, minute=1, second=0, microsecond=0)
+    return min(3600, max(1, math.ceil((next_month - now).total_seconds())))
+
+
 async def supervise(token, database_url, health, *, bot_factory=Bot, sleep=asyncio.sleep):
     delay = 5
     while True:
@@ -150,7 +158,7 @@ async def supervise(token, database_url, health, *, bot_factory=Bot, sleep=async
             raise
         except asyncpg.InsufficientResourcesError as exc:
             if 'quota' in str(exc).lower():
-                delay = 3600
+                delay = quota_retry_delay(datetime.now(timezone.utc))
             log.warning('Postgres sin recursos. Próximo intento en %s segundos', delay)
         except Exception as exc:
             log.warning('Reinicio recuperable: %s', type(exc).__name__)

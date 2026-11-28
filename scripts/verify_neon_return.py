@@ -14,7 +14,7 @@ from dotenv import dotenv_values
 
 
 ROOT = Path(__file__).resolve().parents[1]
-READY_URL = 'https://asistente-general-h3ph.onrender.com/readyz'
+READY_URL = 'https://contador-de-bumps.onrender.com/readyz'
 GUILD = '1423388693082935420'
 BOT = '1444824969480769718'
 

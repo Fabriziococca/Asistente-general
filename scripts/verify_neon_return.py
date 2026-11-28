@@ -1,6 +1,7 @@
 """Verifica el regreso de Chaquetas a Render después de la renovación de Neon."""
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -31,7 +32,7 @@ def ready():
 
 
 def ledger_status(path):
-    with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as db:
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
         if db.execute('SELECT guild,bot FROM config').fetchone() != (int(GUILD), int(BOT)):
             raise ValueError('Alcance inesperado del libro de ventas')
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}

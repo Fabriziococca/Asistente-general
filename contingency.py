@@ -271,11 +271,22 @@ class LocalTickets(discord.Client):
 
     async def process_sale(self, message):
         channel = message.channel
+        wanted = requested_roles(message.content)
+        attachments = message.attachments
+        if not attachments and not self.state.execute(
+            'SELECT 1 FROM sale_payments WHERE channel=? AND buyer=?', (channel.id, message.author.id)
+        ).fetchone():
+            # Explicar cómo pagar también en tickets compartidos. Verificar al titular
+            # antes de guardar su pedido y volver a consultarlo al recibir un pago.
+            member = message.author
+            if isinstance(member, discord.Member) and channel.overwrites_for(member).view_channel is True:
+                day = message.created_at.astimezone(ARGENTINA).date()
+                self.sales.record(message, (), wanted, day, day)
+            return 'Para **' + ', '.join(wanted) + '**, adjuntá la foto o PDF de la transferencia.' if wanted else AUTO
+
         member = await message.guild.fetch_member(message.author.id)
         if member.bot or member.guild_permissions.administrator or channel.overwrites_for(member).view_channel is not True:
             raise SaleReview('No pude confirmar a la persona compradora en los permisos privados del ticket.')
-        wanted = requested_roles(message.content)
-        attachments = message.attachments
         if len(attachments) > 10 or sum(a.size for a in attachments) > 18 * 1024 * 1024:
             raise SaleReview('Los adjuntos superan el límite de lectura.')
         files, parts, digests = [], [], []

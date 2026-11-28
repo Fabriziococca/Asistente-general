@@ -58,6 +58,8 @@ class Tickets(commands.Cog):
         
         # Pool de 3 modelos funcionales solicitados para rotación
         self.model_pool = [
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
             "gemini-3.8-flash",
             "gemini-3.7-flash",
             "gemini-3.6-flash"
@@ -141,11 +143,7 @@ class Tickets(commands.Cog):
         for _ in range(len(self.api_keys)):
             key_index = self.current_key_index
             genai.configure(api_key=self.api_keys[key_index])
-            # El chat prioriza el modelo comprobado más rápido; visión mantiene
-            # el orden 3.8/3.7/3.6 para conservar la prioridad de lectura.
-            models = self.model_pool if image_parts else sorted(
-                self.model_pool,key=lambda name:name != 'gemini-3.6-flash')
-            for model_name in models:
+            for model_name in self.model_pool:
                 if max(self._cooldowns.get((key_index, model_name), 0),
                        self._cooldowns.get(('service', model_name), 0)) > time.monotonic():
                     continue

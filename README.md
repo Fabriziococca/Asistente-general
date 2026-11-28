@@ -15,7 +15,7 @@ Bot de Python/discord.py para atender tickets de Ticket Tool, leer comprobantes 
 - Revisa las entregas interrumpidas al iniciar, ante actividad pendiente y en el barrido horario, hasta tres intentos; después interviene administración. El estado sobrevive a reinicios. `/manual` también pausa los reintentos del ticket.
 - Ante incertidumbre o fallo técnico avisa al administrador desde el primer problema y conserva el ticket. No acusa de fraude ni pide otro pago por fallas de procesamiento.
 
-No hay API bancaria ni confirmación de acreditación. La aprobación se basa en el comprobante, según la política permisiva del propietario. Se mantiene el pool existente: Gemini 3.8 Flash, 3.7 Flash y 3.6 Flash. No se habilita facturación ni se agregan servicios pagos.
+No hay API bancaria ni confirmación de acreditación. La aprobación se basa en el comprobante, según la política permisiva del propietario. Gemini 3.5 Flash-Lite y 3.1 Flash-Lite son las primeras opciones. Los modelos 3.8, 3.7 y 3.6 Flash quedan como respaldo. No se habilita facturación ni se agregan servicios pagos.
 
 ## Conservación
 
@@ -63,7 +63,7 @@ Al desplegar, comprobar commit en Render, carga de cogs, sincronización de `/co
 
 Las consultas frecuentes (precios, cobro, duración, diferencias, comprobantes y acceso) se responden localmente sin Gemini. Las demás usan historial cronológico con autores identificados por Discord y estado real de la compra. No se infiere acreditación ni análisis en curso a partir de frases del cliente. Las respuestas largas se dividen según el límite de Discord y las menciones de la IA no generan pings.
 
-La conversación de compra, por ejemplo «Quiero adquirir el diamante», continúa con Gemini. El chat prioriza 3.6 Flash y conserva 3.8/3.7 como respaldos: en la comprobación del 03/11/2026, 3.8 y 3.7 agotaban su tiempo mientras 3.6 respondía con ambas claves. La lectura de comprobantes mantiene el orden 3.8/3.7/3.6. Ante `ServiceUnavailable` (503), ese modelo espera 120 segundos antes de volver a probarse con cualquier clave; los respaldos siguen disponibles. Los errores de cuota conservan su espera por clave. Los logs registran modelo, índice de clave, tipo de resultado y duración, sin copiar claves ni conversaciones. Una indisponibilidad de Google todavía puede agotar los respaldos; cambiar claves válidas no garantiza resolverla.
+La conversación de compra, por ejemplo «Quiero adquirir el diamante», continúa con Gemini. Ante `ServiceUnavailable` (503), ese modelo espera 120 segundos antes de volver a probarse con cualquier clave; los respaldos siguen disponibles. Los errores de cuota conservan su espera por clave. Los logs registran modelo, índice de clave, tipo de resultado y duración, sin copiar claves ni conversaciones. Una indisponibilidad de Google todavía puede agotar los respaldos; cambiar claves válidas no garantiza resolverla.
 
 `ticket_inbox` guarda IDs y estados, no el texto de las conversaciones. Los mensajes en trámite tienen una reserva temporal; si se reinicia el proceso, se recuperan al vencerla. Los eventos duplicados ya completados no se procesan nuevamente. La revisión de canales y bienvenidas corre al reconectar y una vez por hora en reposo, en lotes de 20 canales. La cola adelanta la revisión cuando vence un reintento. Un ticket con respuesta pendiente no se borra por inactividad; la salida confirmada de su creador aplica el cierre definitivo descrito arriba.
 

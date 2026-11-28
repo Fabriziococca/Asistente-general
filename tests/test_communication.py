@@ -218,14 +218,14 @@ class CommunicationTests(unittest.IsolatedAsyncioTestCase):
         cog._generate_content_with_rotation.assert_awaited_once()
         self.assertIn('5,50 USDT',message.reply.await_args.args[0])
 
-    async def test_chat_tries_fast_gemini_first_without_changing_vision_order(self):
+    async def test_chat_and_receipt_reading_use_the_available_gemini_first(self):
         cog,_,_=fixture();cog.api_keys=['fake']
         model=NS(generate_content=lambda **kw:NS(text='OK'))
         with patch('cogs.tickets.genai.configure'),patch('cogs.tickets.genai.GenerativeModel',return_value=model) as create:
             await cog._generate_content_with_rotation('Compra de Diamante')
             await cog._generate_content_with_rotation('Comprobante',[{'mime_type':'image/png','data':b'test'}])
-        self.assertEqual([call.args[0] for call in create.call_args_list],['gemini-3.6-flash','gemini-3.8-flash'])
-        self.assertEqual(cog.model_pool,['gemini-3.8-flash','gemini-3.7-flash','gemini-3.6-flash'])
+        self.assertEqual([call.args[0] for call in create.call_args_list],['gemini-3.5-flash-lite','gemini-3.5-flash-lite'])
+        self.assertEqual(cog.model_pool[:2], ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'])
 
     def test_payment_instructions_offer_only_current_methods(self):
         for question in ('Lo paso por paypal','Pasame el CBU','como pago'):

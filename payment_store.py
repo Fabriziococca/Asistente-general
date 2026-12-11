@@ -86,35 +86,67 @@ class PaymentStore:
                     rows.append(row)
         return rows
 
-    async def _remember(self, conn, ticket_id, user_id, desired):
+    async def _remember(self, conn, ticket_id, user_id, desired, *, owned=(), replace_if_unpaid=False):
         ticket = await conn.fetchrow("SELECT rangos_solicitados FROM tickets WHERE channel_id=$1 FOR UPDATE", ticket_id)
         delivered = await conn.fetch("""SELECT roles_asignados FROM pagos
             WHERE ticket_id=$1 AND user_id=$2 AND entrega_estado='entregado'""", ticket_id, user_id)
         delivered_roles = {name for row in delivered for name in (row['roles_asignados'] or [])}
-        # "Oro" junto al segundo comprobante NO cancela el Diamante pendiente.
-        # La intención guardada sobrevive a mensajes, reintentos y reinicios.
-        wanted = set((ticket['rangos_solicitados'] or ()) if ticket else ()) | set(desired)
-        remaining = tuple(name for name in PRICES if name in wanted - delivered_roles)
+        excluded = delivered_roles | set(owned or ())
+        existing = tuple((ticket['rangos_solicitados'] or ()) if ticket else ())
+        if replace_if_unpaid and desired:
+            has_unpaid = await conn.fetchval("""SELECT EXISTS(SELECT 1 FROM pagos
+                WHERE ticket_id=$1 AND user_id=$2
+                AND entrega_estado IN ('pendiente','preparado','reintentar','manual'))""", ticket_id, user_id)
+            wanted = set(desired) if not has_unpaid else (set(existing) | set(desired))
+        else:
+            # "Oro" junto al segundo comprobante NO cancela el Diamante pendiente.
+            # La intención guardada sobrevive a mensajes, reintentos y reinicios.
+            wanted = set(existing) | set(desired)
+        remaining = tuple(name for name in PRICES if name in wanted - excluded)
         await conn.execute("""UPDATE tickets SET rangos_solicitados=$2,
             estado=CASE WHEN cardinality($2::text[]) > 0 AND COALESCE(estado,'abierto') NOT IN ('pausado','salio','cerrado')
                 THEN 'abierto' ELSE estado END WHERE channel_id=$1""",
             ticket_id, list(remaining) or None)
         return remaining
 
-    async def remember(self, ticket_id, user_id, desired):
+    async def remember(self, ticket_id, user_id, desired, *, owned=()):
         """Persiste el pedido antes de leer archivos o llamar a la IA."""
         async with self.pool.acquire(timeout=10) as conn:
             async with conn.transaction():
                 await conn.execute("SELECT pg_advisory_xact_lock($1)", ticket_id)
-                return await self._remember(conn, ticket_id, user_id, desired)
+                return await self._remember(conn, ticket_id, user_id, desired, owned=owned)
 
-    async def prepare(self, ticket_id, user_id, desired=()):
+    async def set_requested(self, ticket_id, desired):
+        """Reemplaza explícitamente los rangos solicitados por decisión administrativa."""
+        normalized = [name for name in PRICES if name in set(desired or ())]
+        async with self.pool.acquire(timeout=10) as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock($1)", ticket_id)
+                ticket = await conn.fetchrow(
+                    "SELECT user_id, estado FROM tickets WHERE channel_id=$1 FOR UPDATE", ticket_id
+                )
+                if not ticket:
+                    return None
+                if ticket['estado'] in ('salio', 'cerrado'):
+                    return {'closed': True}
+                await conn.execute(
+                    "UPDATE tickets SET rangos_solicitados=$2 WHERE channel_id=$1",
+                    ticket_id, normalized or None,
+                )
+                return {'user_id': ticket['user_id'], 'estado': ticket['estado'], 'desired': tuple(normalized)}
+
+    async def prepare(self, ticket_id, user_id, desired=(), *, owned=(), replace_if_unpaid=False):
         async with self.pool.acquire(timeout=10) as conn:
             async with conn.transaction():
                 await conn.execute("SELECT pg_advisory_xact_lock($1)", ticket_id)
                 if await conn.fetchval("SELECT estado IN ('salio','cerrado') FROM tickets WHERE channel_id=$1", ticket_id):
                     return {'closed': True}
-                desired = await self._remember(conn, ticket_id, user_id, desired)
+                raw_desired = tuple(desired or ())
+                owned_set = set(owned or ())
+                owned_requested = tuple(r for r in PRICES if r in (set(raw_desired) & owned_set))
+                desired = await self._remember(
+                    conn, ticket_id, user_id, raw_desired, owned=owned_set, replace_if_unpaid=replace_if_unpaid
+                )
                 pending = await conn.fetchrow("""SELECT * FROM pagos WHERE ticket_id=$1 AND user_id=$2
                     AND entrega_estado IN ('preparado','reintentar','manual') ORDER BY pago_id LIMIT 1""", ticket_id, user_id)
                 if pending:
@@ -135,23 +167,48 @@ class PaymentStore:
                 # Nunca se suman pesos y cripto entre sí ni se utiliza saldo de medios retirados.
                 split = split_purchase(totals, desired)
                 for currency, amount in totals.items():
-                    roles, missing = choose_roles(amount, currency, desired)
+                    roles, missing = choose_roles(amount, currency, desired, owned=owned_set)
                     if not roles and currency in split:
                         roles = split[currency]
                     if not roles:
                         continue
+                    expected_price = sum((PRICES[r][currency] for r in roles), Decimal(0))
+                    overpaid = amount - expected_price
                     delivery_id = str(uuid4())
                     ids = [row['pago_id'] for row in rows if row['moneda'] == currency]
                     await conn.execute("""UPDATE pagos SET entrega_id=$2, roles_asignados=$3,
                         concepto=$4, entrega_estado='preparado', entrega_actualizada=CURRENT_TIMESTAMP, aviso_pendiente=FALSE
                         WHERE pago_id=ANY($1::int[])""", ids, delivery_id, list(roles), ", ".join(roles))
                     row = await conn.fetchrow("SELECT * FROM pagos WHERE entrega_id=$1 ORDER BY pago_id LIMIT 1", delivery_id)
-                    return {"delivery": dict(row)}
+                    return {
+                        "delivery": dict(row),
+                        "overpaid": overpaid,
+                        "overpaid_currency": currency,
+                        "expected_price": expected_price,
+                        "paid_amount": amount,
+                        "owned_overlap": owned_requested,
+                    }
                 currency = next(iter(totals))
-                _, missing = choose_roles(totals[currency], currency, desired)
+                _, missing = choose_roles(totals[currency], currency, desired, owned=owned_set)
                 pending_ids = [row['pago_id'] for row in rows]
                 if len(totals) > 1:
                     return {"totals":totals,"missing":None,"desired":tuple(desired),"mixed":True,"pending_ids":pending_ids}
+                already_owned = ()
+                if not desired and owned_set:
+                    if owned_requested:
+                        already_owned = owned_requested
+                    else:
+                        inferred, _ = choose_roles(totals[currency], currency)
+                        if inferred and set(inferred).issubset(owned_set):
+                            already_owned = inferred
+                if already_owned:
+                    return {
+                        "totals": totals,
+                        "missing": None,
+                        "desired": (),
+                        "already_owned": already_owned,
+                        "pending_ids": pending_ids,
+                    }
                 return {"totals": totals, "missing": missing, "desired": tuple(desired),"pending_ids":pending_ids}
 
     async def attempt(self, delivery_id):

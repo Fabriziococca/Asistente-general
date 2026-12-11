@@ -107,7 +107,43 @@ class ReceiptTests(unittest.TestCase):
 
     def test_role_questions_are_not_purchase_orders(self):
         self.assertFalse(requested_roles('¿Diamante incluye Oro y Plata?'))
+        self.assertFalse(requested_roles('Quiero saber cuánto cuesta diamante'))
         self.assertEqual(requested_roles('Quiero los tres'), ('Diamante', 'Oro', 'Plata'))
+
+    def test_requested_roles_respects_ownership_and_exclusions(self):
+        cases = [
+            ('Quiero el diamante y el plata , ya tengo el oro', ('Diamante', 'Plata')),
+            ('Quiero el diamante y el plata ya tengo el oro', ('Diamante', 'Plata')),
+            ('Ya tengo el oro, quiero el diamante y el plata', ('Diamante', 'Plata')),
+            ('Quiero diamante y plata, el oro ya lo tengo', ('Diamante', 'Plata')),
+            ('El oro ya lo tengo y quiero diamante', ('Diamante',)),
+            ('Quiero los tres menos el oro', ('Diamante', 'Plata')),
+            ('Todos menos oro y plata', ('Diamante',)),
+            ('Quiero diamante y plata, oro no', ('Diamante', 'Plata')),
+            ('Sin oro, quiero diamante y plata', ('Diamante', 'Plata')),
+            ('No quiero oro, solo diamante', ('Diamante',)),
+            ('Quiero diamante no quiero oro', ('Diamante',)),
+            ('No quiero el oro', ()),
+            ('No compro oro, compro diamante', ('Diamante',)),
+            ('Tengo el oro, quiero el diamante', ('Diamante',)),
+            ('Ya tengo el oro, quiero los otros dos', ('Diamante', 'Plata')),
+            ('Ya tengo el oro', ()),
+            ('No tengo el rango oro', ()),
+            ('Ya pagué el resto', ()),
+            ('Ya pagué el diamante', ('Diamante',)),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(requested_roles(text), expected)
+
+    def test_choose_roles_excludes_already_owned_roles(self):
+        self.assertEqual(
+            choose_roles(Decimal(8200), 'ARS', ('Diamante', 'Oro', 'Plata'), owned=('Oro',)),
+            (('Diamante', 'Plata'), Decimal(0)),
+        )
+        self.assertEqual(choose_roles(Decimal(5300), 'ARS', ('Oro',), owned=('Oro',)), ((), None))
+        self.assertEqual(choose_roles(Decimal(5300), 'ARS', (), owned=('Oro',)), ((), None))
+        self.assertEqual(choose_roles(Decimal(8200), 'ARS', (), owned=('Oro',)), (('Diamante', 'Plata'), Decimal(0)))
 
     def test_optional_operation_id_and_stable_key(self):
         first, _ = parse(reading(numero_operacion='E179-2432'))

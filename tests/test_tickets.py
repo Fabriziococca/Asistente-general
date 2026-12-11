@@ -46,7 +46,7 @@ def fixture():
     cog = Tickets(bot)
     cog._read_local_receipts = AsyncMock(return_value='{"comprobantes":[]}')
     cog.payments = NS(known=AsyncMock(return_value=None), save=AsyncMock(return_value=[]),
-                      remember=AsyncMock(),
+                      remember=AsyncMock(), set_requested=AsyncMock(return_value={'user_id': 123, 'estado': 'abierto', 'desired': ('Diamante', 'Plata')}),
                       prepare=AsyncMock(return_value={'empty': True}),
                       attempt=AsyncMock(return_value=1), finish=AsyncMock(return_value={'remaining':(), 'pending':False}), failed=AsyncMock(),
                       completed=AsyncMock(return_value=[]), reopen=AsyncMock(return_value=None),
@@ -308,3 +308,92 @@ class TicketTests(unittest.IsolatedAsyncioTestCase):
         for name, prices in PRICES.items():
             self.assertEqual(float(prices['ARS']), ROLES[name]['ars'])
             self.assertEqual(float(prices['USDT']), ROLES[name]['usdt'])
+
+    async def test_already_owned_requested_role_replies_without_gemini(self):
+        cog, _, msg = fixture()
+        msg.author.roles = [NS(id=ROLES['Oro']['id'])]
+        msg.content = 'Quiero el oro'
+        cog._generate_content_with_rotation = AsyncMock()
+        await cog.handle_support_query(msg)
+        cog._generate_content_with_rotation.assert_not_awaited()
+        reply = msg.reply.await_args.args[0]
+        self.assertIn('**Oro**', reply)
+        self.assertIn('Diamante, Plata', reply)
+
+    async def test_prompt_includes_owned_roles_and_correction_rule(self):
+        cog, _, msg = fixture()
+        msg.author.roles = [NS(id=ROLES['Oro']['id'])]
+        msg.content = 'Quiero el diamante y el plata , ya tengo el oro'
+        msg.channel.typing = lambda: Connection()
+        cog._generate_content_with_rotation = AsyncMock(return_value='Son $8.200 ARS por Diamante y Plata.')
+        await cog.handle_support_query(msg)
+        prompt = cog._generate_content_with_rotation.await_args.args[0]
+        self.assertIn('"owned_roles": ["Oro"]', prompt)
+        self.assertIn("nunca digas 'Exacto'", prompt)
+
+    async def test_receipt_pending_followup_notifies_admin(self):
+        cog, conn, msg = fixture()
+        msg.content = 'Si ya pagué'
+        cog.payments.summary.return_value = {
+            'state': 'receipt_pending', 'roles': [], 'pending_roles': ['Diamante', 'Oro', 'Plata']
+        }
+        await cog.handle_support_query(msg)
+        msg.reply.assert_awaited_once()
+        self.assertTrue(any('conservar=TRUE' in call.args[0] for call in conn.execute.await_args_list))
+        self.assertTrue(any('<@1221274084718018562>' in (s or '') for s in msg.channel.sent))
+
+    async def test_already_owned_payment_notifies_admin_for_review(self):
+        from decimal import Decimal
+        cog, _, msg = fixture()
+        cog.payments.prepare.return_value = {
+            'totals': {'ARS': Decimal('5300.00')},
+            'missing': None,
+            'desired': (),
+            'already_owned': ('Oro',),
+            'pending_ids': [1],
+        }
+        await cog._handle_pending_purchase(msg)
+        self.assertTrue(any('ya tenés **Oro**' in (s or '') for s in msg.channel.sent))
+        self.assertTrue(any('<@1221274084718018562>' in (s or '') for s in msg.channel.sent))
+
+    async def test_overpayment_with_owned_overlap_delivers_and_alerts_admin(self):
+        from decimal import Decimal
+        cog, _, msg = fixture()
+        cog.payments.prepare.side_effect = [
+            {
+                'delivery': dict(delivery(), roles_asignados=['Diamante', 'Plata']),
+                'overpaid': Decimal('5300.00'),
+                'overpaid_currency': 'ARS',
+                'expected_price': Decimal('8200.00'),
+                'paid_amount': Decimal('13500.00'),
+                'owned_overlap': ('Oro',),
+            },
+            {'empty': True},
+        ]
+        cog._fulfill_delivery = AsyncMock(return_value=True)
+        await cog._handle_pending_purchase(msg)
+        cog._fulfill_delivery.assert_awaited_once()
+        self.assertTrue(any('5300.00 ARS' in (s or '') and '<@1221274084718018562>' in (s or '') for s in msg.channel.sent))
+
+    async def test_corregir_pedido_command_updates_and_respects_manual_mode(self):
+        cog, _, msg = fixture()
+        cog._handle_pending_purchase = AsyncMock(return_value=True)
+        interaction = NS(
+            channel=msg.channel,
+            guild=msg.guild,
+            response=NS(defer=AsyncMock(), send_message=AsyncMock()),
+            followup=NS(send=AsyncMock()),
+        )
+        await Tickets.corregir_pedido.callback(cog, interaction, 'Diamante,Plata')
+        self.assertTrue(Tickets.corregir_pedido.default_permissions.administrator)
+        self.assertTrue(Tickets.corregir_pedido.checks)
+        cog.payments.set_requested.assert_awaited_once_with(msg.channel.id, ('Diamante', 'Plata'))
+        cog._handle_pending_purchase.assert_awaited_once()
+        self.assertFalse(cog._handle_pending_purchase.await_args.kwargs['respect_owned'])
+        self.assertIn('Diamante, Plata', interaction.followup.send.await_args.args[0])
+
+        cog._handle_pending_purchase.reset_mock()
+        cog.payments.set_requested.return_value = {'user_id': 123, 'estado': 'pausado', 'desired': ('Diamante',)}
+        await Tickets.corregir_pedido.callback(cog, interaction, 'Diamante')
+        cog._handle_pending_purchase.assert_not_awaited()
+        self.assertIn('modo manual', interaction.followup.send.await_args.args[0])

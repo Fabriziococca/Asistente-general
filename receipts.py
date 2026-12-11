@@ -16,17 +16,71 @@ def normalize(text):
                    if not unicodedata.combining(c))
 
 
+_BUY_INTENT = re.compile(
+    r'(?<!\bno\s)\b(quiero(?!\s+(?:saber|consultar|preguntar)\b)|compro|comprar|me llevo|llevo|dame|pasame|'
+    r'voy por|necesito|me falta|me faltan|adquirir|sumar|agregar|activar|elegi|elijo|'
+    r'pague|transferi|mande|envie)\b'
+)
+_ALL_ROLES = re.compile(r'\b(todos|los (?:tres|3)|3 rangos|tres rangos|los otros (?:dos|2)|los(?: rangos)? que me faltan)\b')
+_CLAUSE_SPLIT = re.compile(
+    r'[,;.\n!?]+|'
+    r'\b(?:pero|aunque|porque|ya que|solo que)\b|'
+    r'(?=\b(?:ya\s+(?:tengo|poseo|habia\s+(?:comprado|pagado|adquirido)|contaba\s+con)|'
+    r'menos|excepto|salvo|sin|'
+    r'no\s+(?:quiero|necesito|compro|me\s+interesa|incluir|incluyas)|'
+    r'(?<!\bno\s)(?<!\bsolo\s)(?:quiero(?!\s+(?:saber|consultar|preguntar)\b)|compro|comprar|me\s+llevo|llevo|dame|'
+    r'voy\s+por|me\s+falta|me\s+faltan)|solo\s+(?:quiero|el|los|diamante|oro|plata))\b)'
+)
+_EXCLUDE_CLAUSE = re.compile(
+    r'\b(?:menos|excepto|salvo|sin|'
+    r'no\s+(?:quiero|necesito|compro|me\s+interesa|incluir|incluyas)|'
+    r'ya\s+(?:tengo|poseo|habia\s+(?:comprado|pagado|adquirido)|contaba\s+con)|'
+    r'ya\s+(?:lo|la|los)\s+(?:tengo|poseo|habia\s+(?:comprado|pagado))|'
+    r'ya\s+(?:compre|pague)\b.*\b(?:antes|ayer|otro\s+ticket|hace|semana|mes))\b'
+)
+_BARE_OWNERSHIP = re.compile(r'(?<!\bno\s)\btengo\b')
+_NO_TENGO = re.compile(r'\bno\s+tengo\b')
+_ROLE_NEGATED_AFTER = {
+    role: re.compile(rf'\b{role.lower()}\b\s+(?:no\b|ya\s+(?:lo|la)\s+(?:tengo|poseo)\b)')
+    for role in PRICES
+}
+_ROLE_NEGATED_BEFORE = {
+    role: re.compile(rf'\b(?:no|sin|menos|excepto|salvo)\s+(?:el\s+|rango\s+|rol\s+)?{role.lower()}\b')
+    for role in PRICES
+}
+
+
 def requested_roles(text):
     text = normalize(text)
+    has_buy_intent = bool(_BUY_INTENT.search(text))
     # Una pregunta sobre qué incluye un rango no constituye una orden de compra.
-    if "incluy" in text or "inclu" in text or ("?" in text and "quiero" not in text):
+    if "incluy" in text or "inclu" in text or ("?" in text and not has_buy_intent):
         return ()
-    if re.search(r'\b(precio|cuanto|cuesta|cuestan|diferencia)\b', text) and not re.search(
-            r'\b(quiero|compro|comprar|me llevo)\b', text):
+    if re.search(r'\b(precio|cuanto|cuesta|cuestan|diferencia)\b', text) and not has_buy_intent:
         return ()
-    if re.search(r"\b(todos|los (tres|3)|3 rangos|tres rangos)\b", text):
-        return tuple(PRICES)
-    return tuple(role for role in PRICES if re.search(rf"\b{role.lower()}\b", text))
+    included, excluded = set(), set()
+    for raw_clause in _CLAUSE_SPLIT.split(text):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        mentioned = {role for role in PRICES if re.search(rf'\b{role.lower()}\b', clause)}
+        clause_buy = bool(_BUY_INTENT.search(clause))
+        if _EXCLUDE_CLAUSE.search(clause):
+            excluded.update(mentioned)
+            continue
+        if _NO_TENGO.search(clause) and not clause_buy:
+            continue
+        if _BARE_OWNERSHIP.search(clause) and not clause_buy:
+            excluded.update(mentioned)
+            continue
+        if _ALL_ROLES.search(clause):
+            included.update(PRICES)
+        for role in mentioned:
+            if _ROLE_NEGATED_BEFORE[role].search(clause) or _ROLE_NEGATED_AFTER[role].search(clause):
+                excluded.add(role)
+            else:
+                included.add(role)
+    return tuple(role for role in PRICES if role in included - excluded)
 
 
 def attachment_mime(attachment):
@@ -153,15 +207,20 @@ def parse_receipts(text, count):
     return accepted, issues
 
 
-def choose_roles(amount, currency, desired=()):
+def choose_roles(amount, currency, desired=(), owned=()):
     """Los precios y la entrega se deciden en Python, nunca mediante órdenes del LLM."""
     if currency not in ('ARS', 'USDT'):
         return (), None
+    owned_set = set(owned or ())
     if desired:
-        price = sum((PRICES[r][currency] for r in desired), Decimal(0))
-        return (tuple(desired), Decimal(0)) if amount >= price else ((), price - amount)
-    for size in range(1, 4):
-        for roles in itertools.combinations(PRICES, size):
+        effective = tuple(r for r in desired if r not in owned_set)
+        if not effective:
+            return (), None
+        price = sum((PRICES[r][currency] for r in effective), Decimal(0))
+        return (effective, Decimal(0)) if amount >= price else ((), price - amount)
+    available = tuple(r for r in PRICES if r not in owned_set)
+    for size in range(1, len(available) + 1):
+        for roles in itertools.combinations(available, size):
             if amount == sum((PRICES[r][currency] for r in roles), Decimal(0)):
                 return roles, Decimal(0)
     return (), None

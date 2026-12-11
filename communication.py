@@ -27,14 +27,17 @@ def local_answer(content, *, suggestion=False, purchase=None):
         return None
     desired = requested_roles(content)
     purchase = purchase or {}
-    followup = desired and (purchase.get('has_attachment') or purchase.get('receipt_reading') or
-                            purchase.get('state') in ('delivered','receipt_pending','delivery_pending'))
+    owned = set(purchase.get('owned_roles') or ())
+    effective_desired = tuple(role for role in desired if role not in owned)
+    followup = effective_desired and (purchase.get('has_attachment') or purchase.get('receipt_reading') or
+                                      purchase.get('state') in ('delivered','receipt_pending','delivery_pending'))
     if purchase.get('has_attachment') or purchase.get('receipt_reading') or purchase.get('state') in ('receipt_pending','delivery_pending'):
         followup = followup or text in ('','y','ya','listo','hola','buenas','ok') or re.search(
             r'\b(que paso|cuando|me faltan?|sigo esperando|estafa|reclamo|nadie responde|y ahora)\b', text)
     if followup or re.search(r'\b(ya pague|ya transferi|ya mande|ya envie|mande la foto|pase la foto|comprobante|mi rango|mi rol|mis rangos|no me (llego|llegaron|dieron|da|dan)|donde (esta|estan))\b', text):
         reading = purchase.get('receipt_reading')
-        prefix = f"El pedido es **{', '.join(purchase.get('pending_roles') or desired)}**. " if desired else ''
+        shown_roles = purchase.get('pending_roles') or effective_desired
+        prefix = f"El pedido es **{', '.join(shown_roles)}**. " if effective_desired and shown_roles else ''
         if reading == 'pending':
             return prefix + "Tu comprobante está en el ticket y su lectura sigue pendiente. El bot reintentará automáticamente; no hace falta reenviarlo ni volver a pagar."
         if reading == 'manual':

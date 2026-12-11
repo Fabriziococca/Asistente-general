@@ -313,3 +313,141 @@ class PaymentDatabaseTests(unittest.IsolatedAsyncioTestCase):
         await self.store.finish(delivery['entrega_id'],-456)
         await self.store.initialize()
         self.assertTrue(await self.conn.fetchval("SELECT conservar FROM tickets WHERE channel_id=-456"))
+
+    async def test_existing_oro_owner_buying_diamante_and_plata_delivers_automatically(self):
+        from unittest.mock import AsyncMock
+        from test_tickets import attachment, Connection
+        from test_receipts import reading
+        from cogs.tickets import ROLES
+        cog, message = self.purchase_bot()
+        message.author.roles = [NS(id=ROLES['Oro']['id'])]
+        message.channel.typing = lambda: Connection()
+        cog._generate_content_with_rotation = AsyncMock(return_value='Son $8.200 ARS por Diamante y Plata.')
+        message.content = 'Quiero el diamante y el plata , ya tengo el oro'
+        message.attachments = []
+        await cog.on_message(message)
+        self.assertEqual(
+            await self.conn.fetchval("SELECT rangos_solicitados FROM tickets WHERE channel_id=-456"),
+            ['Diamante', 'Plata'],
+        )
+        message.id += 1
+        message.content = ''
+        message.attachments = [attachment(b'comprobante-8200', 'application/pdf', 'comprobante.pdf')]
+        cog._generate_content_with_rotation = AsyncMock(return_value=json.dumps({
+            'comprobantes': [reading(monto=8200, numero_operacion='OP8200DIAMPLATA')]
+        }))
+        await cog.on_message(message)
+        self.assertEqual(
+            {r.id for r in message.author.roles},
+            {ROLES['Diamante']['id'], ROLES['Oro']['id'], ROLES['Plata']['id']},
+        )
+        pago = await self.conn.fetchrow("SELECT concepto, roles_asignados, entrega_estado FROM pagos WHERE monto=8200")
+        self.assertEqual(pago['concepto'], 'Diamante, Plata')
+        self.assertEqual(pago['roles_asignados'], ['Diamante', 'Plata'])
+        self.assertEqual(pago['entrega_estado'], 'entregado')
+        ticket = await self.conn.fetchrow("SELECT estado, rangos_solicitados FROM tickets WHERE channel_id=-456")
+        self.assertEqual(ticket['estado'], 'completado')
+        self.assertIsNone(ticket['rangos_solicitados'])
+
+    async def test_existing_oro_owner_requesting_all_three_only_pays_missing_and_overpay_alerts(self):
+        from unittest.mock import AsyncMock
+        from test_tickets import attachment
+        from test_receipts import reading
+        from cogs.tickets import ROLES
+        cog, message = self.purchase_bot()
+        message.author.roles = [NS(id=ROLES['Oro']['id'])]
+        message.content = 'Quiero los tres'
+        message.attachments = [attachment(b'overpay-13500', 'application/pdf')]
+        cog._generate_content_with_rotation = AsyncMock(return_value=json.dumps({
+            'comprobantes': [reading(monto=13500, numero_operacion='OP13500OVERPAY')]
+        }))
+        await cog.on_message(message)
+        self.assertEqual(
+            {r.id for r in message.author.roles},
+            {ROLES['Diamante']['id'], ROLES['Oro']['id'], ROLES['Plata']['id']},
+        )
+        pago = await self.conn.fetchrow("SELECT concepto, roles_asignados, entrega_estado FROM pagos WHERE monto=13500")
+        self.assertEqual(pago['roles_asignados'], ['Diamante', 'Plata'])
+        self.assertEqual(pago['entrega_estado'], 'entregado')
+        self.assertTrue(any('5300.00 ARS' in (s or '') for s in message.channel.sent))
+        self.assertTrue(await self.conn.fetchval("SELECT conservar FROM tickets WHERE channel_id=-456"))
+
+    async def test_existing_oro_owner_paying_for_oro_alerts_admin_instead_of_false_delivery(self):
+        from unittest.mock import AsyncMock
+        from test_tickets import attachment
+        from test_receipts import reading
+        from cogs.tickets import ROLES
+        cog, message = self.purchase_bot()
+        message.author.roles = [NS(id=ROLES['Oro']['id'])]
+        message.content = 'Quiero Oro'
+        message.attachments = [attachment(b'oro-5300', 'application/pdf')]
+        cog._generate_content_with_rotation = AsyncMock(return_value=json.dumps({
+            'comprobantes': [reading(monto=5300, numero_operacion='OP5300ALREADY')]
+        }))
+        await cog.on_message(message)
+        message.author.add_roles.assert_not_awaited()
+        pago = await self.conn.fetchrow("SELECT entrega_estado FROM pagos WHERE monto=5300")
+        self.assertEqual(pago['entrega_estado'], 'pendiente')
+        self.assertTrue(any('ya tenés **Oro**' in (s or '') for s in message.channel.sent))
+        self.assertTrue(await self.conn.fetchval("SELECT conservar FROM tickets WHERE channel_id=-456"))
+
+    async def test_buyer_can_change_selection_before_paying_without_sticking_old_roles(self):
+        from unittest.mock import AsyncMock
+        from test_tickets import attachment, Connection
+        from test_receipts import reading
+        from cogs.tickets import ROLES
+        cog, message = self.purchase_bot()
+        message.channel.typing = lambda: Connection()
+        cog._generate_content_with_rotation = AsyncMock(return_value='Dale, decime cuando transfieras.')
+        message.content = 'Quiero los tres'
+        message.attachments = []
+        await cog.on_message(message)
+        self.assertEqual(
+            await self.conn.fetchval("SELECT rangos_solicitados FROM tickets WHERE channel_id=-456"),
+            ['Diamante', 'Oro', 'Plata'],
+        )
+        message.id += 1
+        message.content = 'Mejor solo Diamante'
+        await cog.on_message(message)
+        self.assertEqual(
+            await self.conn.fetchval("SELECT rangos_solicitados FROM tickets WHERE channel_id=-456"),
+            ['Diamante'],
+        )
+        message.id += 1
+        message.content = ''
+        message.attachments = [attachment(b'diamante-5900')]
+        cog._generate_content_with_rotation = AsyncMock(return_value=json.dumps({
+            'comprobantes': [reading(monto=5900, numero_operacion='OP5900CHANGED')]
+        }))
+        await cog.on_message(message)
+        self.assertEqual({r.id for r in message.author.roles}, {ROLES['Diamante']['id']})
+        self.assertEqual(
+            await self.conn.fetchval("SELECT concepto FROM pagos WHERE monto=5900"),
+            'Diamante',
+        )
+
+    async def test_corregir_pedido_reconciles_stuck_partial_payment_end_to_end(self):
+        from unittest.mock import AsyncMock
+        from cogs.tickets import Tickets, ROLES
+        cog, message = self.purchase_bot()
+        message.author.roles = [NS(id=ROLES['Oro']['id'])]
+        await self.store.save(self.message, [Receipt(0, Decimal(8200), 'ARS', 'transferencia', 'OP8200STUCK')], ['stuck-hash'])
+        await self.conn.execute("UPDATE tickets SET rangos_solicitados=$1 WHERE channel_id=-456", ['Diamante', 'Oro', 'Plata'])
+        interaction = NS(
+            channel=message.channel,
+            guild=message.guild,
+            response=NS(defer=AsyncMock(), send_message=AsyncMock()),
+            followup=NS(send=AsyncMock()),
+        )
+        await Tickets.corregir_pedido.callback(cog, interaction, 'Diamante,Plata')
+        self.assertEqual(
+            {r.id for r in message.author.roles},
+            {ROLES['Diamante']['id'], ROLES['Oro']['id'], ROLES['Plata']['id']},
+        )
+        pago = await self.conn.fetchrow("SELECT concepto, roles_asignados, entrega_estado FROM pagos WHERE monto=8200")
+        self.assertEqual(pago['concepto'], 'Diamante, Plata')
+        self.assertEqual(pago['roles_asignados'], ['Diamante', 'Plata'])
+        self.assertEqual(pago['entrega_estado'], 'entregado')
+        ticket = await self.conn.fetchrow("SELECT estado, rangos_solicitados FROM tickets WHERE channel_id=-456")
+        self.assertEqual(ticket['estado'], 'completado')
+        self.assertIsNone(ticket['rangos_solicitados'])
